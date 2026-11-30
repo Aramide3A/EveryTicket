@@ -14,6 +14,9 @@ export function createR2ObjectStore({ config, client, signUrl }: { config: R2Con
     endpoint: config.endpoint,
     region: 'auto',
     forcePathStyle: true,
+    // A presigned PUT has no body when signed. The SDK's default CRC32 would
+    // checksum an empty body and reject the actual image uploaded by the browser.
+    requestChecksumCalculation: 'WHEN_REQUIRED',
     credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
   });
   const signingClient = client ?? r2Client;
