@@ -542,16 +542,16 @@ export async function getAdministrationSummary({
   const admin = await database.applicationProfile.findFirst({ where: { id: adminProfileId, status: 'ACTIVE', ...profileRoleFilter('ADMIN') }, select: { id: true } });
   if (!admin) throw new Error('administrator access is unavailable');
   const [orders, refunds, payouts] = await Promise.all([
-    database.order.findMany({ where: { status: 'PAID' }, select: { totalKobo: true, platformFeeKobo: true } }),
-    database.refundRequest.findMany({ where: { status: { in: ['REQUESTED', 'APPROVED', 'PROCESSING'] } }, select: { totalRefundKobo: true } }),
-    database.payoutRequest.findMany({ where: { status: { in: ['REQUESTED', 'APPROVED'] } }, select: { requestedAmountKobo: true } }),
+    database.order.aggregate({ where: { status: 'PAID' }, _count: { _all: true }, _sum: { totalKobo: true, platformFeeKobo: true } }),
+    database.refundRequest.aggregate({ where: { status: { in: ['REQUESTED', 'APPROVED', 'PROCESSING'] } }, _sum: { totalRefundKobo: true } }),
+    database.payoutRequest.aggregate({ where: { status: { in: ['REQUESTED', 'APPROVED'] } }, _sum: { requestedAmountKobo: true } }),
   ]);
   return {
-    paidOrderCount: orders.length,
-    totalPaidKobo: orders.reduce((total, order) => total + order.totalKobo, 0),
-    platformFeeRevenueKobo: orders.reduce((total, order) => total + order.platformFeeKobo, 0),
-    refundLiabilityKobo: refunds.reduce((total, refund) => total + refund.totalRefundKobo, 0),
-    payoutLiabilityKobo: payouts.reduce((total, payout) => total + payout.requestedAmountKobo, 0),
+    paidOrderCount: orders._count._all,
+    totalPaidKobo: orders._sum.totalKobo ?? 0,
+    platformFeeRevenueKobo: orders._sum.platformFeeKobo ?? 0,
+    refundLiabilityKobo: refunds._sum.totalRefundKobo ?? 0,
+    payoutLiabilityKobo: payouts._sum.requestedAmountKobo ?? 0,
   };
 }
 
@@ -600,19 +600,20 @@ export async function listAdministrationPayoutRequests({ database, adminProfileI
   });
 }
 
-export async function pageAdministrationEvents({ database, adminProfileId, state, page, pageSize, skip }: { database: PrismaClient; adminProfileId: string; state?: 'DRAFT' | 'PUBLISHED' | 'SUSPENDED' | 'CANCELLED'; page: number; pageSize: number; skip: number }) {
+export async function pageAdministrationEvents({ database, adminProfileId, state, query, page, pageSize, skip }: { database: PrismaClient; adminProfileId: string; query?: string; state?: 'DRAFT' | 'PUBLISHED' | 'SUSPENDED' | 'CANCELLED'; page: number; pageSize: number; skip: number }) {
   await requireActiveAdministrator(database, adminProfileId);
-  const where = state ? { status: state } : undefined;
+  const text = query?.trim();
+  const where = { ...(state ? { status: state } : {}), ...(text ? { OR: [{ title: { contains: text, mode: 'insensitive' as const } }, { slug: { contains: text, mode: 'insensitive' as const } }, { organizer: { user: { email: { contains: text, mode: 'insensitive' as const } } } }] } : {}) };
   const select = { id: true, title: true, slug: true, status: true, featured: true, startAt: true, endAt: true, organizer: { select: { id: true, user: { select: { name: true, email: true } } } } } as const;
   const [items, total] = await database.$transaction([database.event.findMany({ where, select, orderBy: { createdAt: 'desc' }, skip, take: pageSize }), database.event.count({ where })]);
   return { items, page, pageSize, total };
 }
 
-export async function pageAdministrationProfiles({ database, adminProfileId, query, page, pageSize, skip }: { database: PrismaClient; adminProfileId: string; query?: string; page: number; pageSize: number; skip: number }) {
+export async function pageAdministrationProfiles({ database, adminProfileId, query, role, page, pageSize, skip }: { database: PrismaClient; adminProfileId: string; query?: string; role?: 'CUSTOMER' | 'ORGANIZER'; page: number; pageSize: number; skip: number }) {
   await requireActiveAdministrator(database, adminProfileId);
   const text = query?.trim();
-  const where = text ? { OR: [{ user: { name: { contains: text, mode: 'insensitive' as const } } }, { user: { email: { contains: text, mode: 'insensitive' as const } } }] } : undefined;
-  const select = { id: true, role: true, status: true, blockedAt: true, blockedByProfileId: true, blockReason: true, createdAt: true, user: { select: { name: true, email: true } } } as const;
+  const where = { ...(text ? { OR: [{ user: { name: { contains: text, mode: 'insensitive' as const } } }, { user: { email: { contains: text, mode: 'insensitive' as const } } }] } : {}), ...(role ? { AND: [profileRoleFilter(role)] } : {}) };
+  const select = { id: true, role: true, roles: true, status: true, blockedAt: true, blockedByProfileId: true, blockReason: true, createdAt: true, user: { select: { name: true, email: true } } } as const;
   const [items, total] = await database.$transaction([database.applicationProfile.findMany({ where, select, orderBy: { createdAt: 'desc' }, skip, take: pageSize }), database.applicationProfile.count({ where })]);
   return { items, page, pageSize, total };
 }
@@ -626,18 +627,20 @@ export async function pageAdministrationOrders({ database, adminProfileId, query
   return { items, page, pageSize, total };
 }
 
-export async function pageAdministrationRefundRequests({ database, adminProfileId, page, pageSize, skip, status }: { database: PrismaClient; adminProfileId: string; page: number; pageSize: number; skip: number; status?: 'REQUESTED' | 'APPROVED' | 'REJECTED' | 'PROCESSING' | 'PROCESSED' | 'FAILED' | 'CANCELLED' }) {
+export async function pageAdministrationRefundRequests({ database, adminProfileId, page, pageSize, skip, status, query }: { database: PrismaClient; adminProfileId: string; query?: string; page: number; pageSize: number; skip: number; status?: 'REQUESTED' | 'APPROVED' | 'REJECTED' | 'PROCESSING' | 'PROCESSED' | 'FAILED' | 'CANCELLED' }) {
   await requireActiveAdministrator(database, adminProfileId);
   const select = { id: true, status: true, ticketRefundKobo: true, platformFeeRefundKobo: true, totalRefundKobo: true, reason: true, requestedAt: true, reviewReason: true, gatewayRefundReference: true, gatewayStatus: true, processedAt: true, organizer: { select: { id: true, user: { select: { name: true, email: true } } } }, event: { select: { id: true, title: true } }, order: { select: { id: true, reference: true } } } as const;
-  const where = status ? { status } : undefined;
+  const text = query?.trim();
+  const where = { ...(status ? { status } : {}), ...(text ? { OR: [{ event: { title: { contains: text, mode: 'insensitive' as const } } }, { organizer: { user: { name: { contains: text, mode: 'insensitive' as const } } } }, { organizer: { user: { email: { contains: text, mode: 'insensitive' as const } } } }, { order: { reference: { contains: text, mode: 'insensitive' as const } } }] } : {}) };
   const [items, total] = await database.$transaction([database.refundRequest.findMany({ where, select, orderBy: { requestedAt: 'desc' }, skip, take: pageSize }), database.refundRequest.count({ where })]);
   return { items, page, pageSize, total };
 }
 
-export async function pageAdministrationPayoutRequests({ database, adminProfileId, page, pageSize, skip, status }: { database: PrismaClient; adminProfileId: string; page: number; pageSize: number; skip: number; status?: 'REQUESTED' | 'APPROVED' | 'REJECTED' | 'PAID' | 'CANCELLED' }) {
+export async function pageAdministrationPayoutRequests({ database, adminProfileId, page, pageSize, skip, status, query }: { database: PrismaClient; adminProfileId: string; query?: string; page: number; pageSize: number; skip: number; status?: 'REQUESTED' | 'APPROVED' | 'REJECTED' | 'PAID' | 'CANCELLED' }) {
   await requireActiveAdministrator(database, adminProfileId);
   const select = { id: true, status: true, requestedAmountKobo: true, calculatedPayableKobo: true, requestedAt: true, reviewReason: true, transferReference: true, transferDate: true, paidAt: true, organizer: { select: { id: true, user: { select: { name: true, email: true } } } }, event: { select: { id: true, title: true } } } as const;
-  const where = status ? { status } : undefined;
+  const text = query?.trim();
+  const where = { ...(status ? { status } : {}), ...(text ? { OR: [{ event: { title: { contains: text, mode: 'insensitive' as const } } }, { organizer: { user: { name: { contains: text, mode: 'insensitive' as const } } } }, { organizer: { user: { email: { contains: text, mode: 'insensitive' as const } } } }, { transferReference: { contains: text, mode: 'insensitive' as const } }] } : {}) };
   const [items, total] = await database.$transaction([database.payoutRequest.findMany({ where, select, orderBy: { requestedAt: 'desc' }, skip, take: pageSize }), database.payoutRequest.count({ where })]);
   return { items, page, pageSize, total };
 }

@@ -67,6 +67,13 @@ export async function finalizePaidOrder({
       }),
     ]);
 
+    // Lock ticket types in the same order as checkout. A hold is usable only if
+    // it still protects inventory at finalization time, not merely when paid.
+    for (const ticketTypeId of [...new Set(lines.map((line) => line.ticketTypeId))].sort()) {
+      await transaction.$queryRaw`SELECT id FROM ticket_type WHERE id = ${ticketTypeId} FOR UPDATE`;
+    }
+    const [{ checkedAt }] = await transaction.$queryRaw<Array<{ checkedAt: Date }>>`SELECT clock_timestamp() AS "checkedAt"`;
+
     const holdsAreValid =
       holds.length === lines.length &&
       lines.every((line) =>
@@ -74,7 +81,8 @@ export async function finalizePaidOrder({
           (hold) =>
             hold.ticketTypeId === line.ticketTypeId &&
             hold.quantity === line.quantity &&
-            hold.expiresAt > paidAt,
+            hold.expiresAt > paidAt &&
+            hold.expiresAt > checkedAt,
         ),
       );
     if (!holdsAreValid) {

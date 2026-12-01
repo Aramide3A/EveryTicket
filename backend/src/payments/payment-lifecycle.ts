@@ -132,7 +132,9 @@ export async function reconcilePendingPayments({
   now: Date;
 }): Promise<{ checked: number; paid: number; needsResolution: number }> {
   const attempts = await database.paymentAttempt.findMany({
-    where: { status: 'INITIALIZED', order: { status: 'PENDING_PAYMENT' } },
+    where: { status: 'INITIALIZED', order: { status: 'PENDING_PAYMENT' }, OR: [{ reconcileAfter: null }, { reconcileAfter: { lte: now } }] },
+    orderBy: [{ reconcileAfter: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
+    take: 100,
     select: { reference: true },
   });
   let paid = 0;
@@ -161,7 +163,9 @@ export async function reconcilePendingPayments({
         needsResolution += 1;
         continue;
       }
-      throw error;
+      console.error(JSON.stringify({ level: 'error', message: 'Payment reconciliation failed', reference: attempt.reference, error: error instanceof Error ? error.message : 'unknown error' }));
+    } finally {
+      await database.paymentAttempt.updateMany({ where: { reference: attempt.reference, status: 'INITIALIZED' }, data: { reconcileAfter: new Date(now.getTime() + 60_000) } });
     }
   }
   return { checked: attempts.length, paid, needsResolution };

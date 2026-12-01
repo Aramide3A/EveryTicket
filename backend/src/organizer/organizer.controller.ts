@@ -1,3 +1,4 @@
+import { cachedScoped } from '../cache/public-cache.js';
 import { BadRequestException, Body, Controller, Delete, Get, Header, Param, Patch, Post, Put, Query, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
@@ -26,7 +27,14 @@ export class OrganizerController {
   @Get('events/:eventId/dashboard')
   async dashboard(@Req() request: Request, @Param('eventId') eventId: string) {
     const profile = await requireActiveProfile(request, 'ORGANIZER');
-    return this.withDatabase((database) => getOrganizerDashboard({ database, organizerProfileId: profile.id, eventId, now: new Date() }));
+    return this.withDatabase(async (database) => {
+      // Ownership remains authoritative on every cache hit.
+      const owned = await database.event.findFirst({ where: { id: eventId, organizerProfileId: profile.id }, select: { endAt: true } });
+      if (!owned) throw new Error('event is unavailable to this organizer');
+      const load = () => getOrganizerDashboard({ database, organizerProfileId: profile.id, eventId, now: new Date() });
+      if (owned.endAt.getTime() > Date.now() && owned.endAt.getTime() - Date.now() <= 10_000) return load();
+      return cachedScoped('organizer', [profile.id, 'dashboard', eventId], 10, load);
+    });
   }
 
   @Get('overview')
@@ -35,7 +43,7 @@ export class OrganizerController {
     const dateFrom = readOptionalDate(from, false);
     const dateTo = readOptionalDate(to, true);
     if (dateFrom && dateTo && dateFrom > dateTo) throw new BadRequestException('from must not be after to');
-    return this.withDatabase((database) => getOrganizerOverview({ database, organizerProfileId: profile.id, dateFrom, dateTo, now: new Date() }));
+    return cachedScoped('organizer', [profile.id, 'overview', request.originalUrl], 10, () => this.withDatabase((database) => getOrganizerOverview({ database, organizerProfileId: profile.id, dateFrom, dateTo, now: new Date() })));
   }
 
   @Get('events/:eventId/orders')
@@ -185,9 +193,9 @@ export class OrganizerController {
   }
 
   @Get('refund-requests')
-  async refundRequests(@Req() request: Request, @Query('page') page?: string, @Query('pageSize') pageSize?: string, @Query('status') status?: string) {
+  async refundRequests(@Req() request: Request, @Query('eventId') eventId?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string, @Query('status') status?: string) {
     const profile = await requireActiveProfile(request, 'ORGANIZER');
-    return this.withDatabase((database) => pageOrganizerRefundRequests({ database, organizerProfileId: profile.id, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PROCESSING', 'PROCESSED', 'FAILED', 'CANCELLED'] as const), ...readPagination(page, pageSize) }));
+    return cachedScoped('organizer', [profile.id, 'refundRequests', request.originalUrl], 10, () => this.withDatabase((database) => pageOrganizerRefundRequests({ database, organizerProfileId: profile.id, eventId, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PROCESSING', 'PROCESSED', 'FAILED', 'CANCELLED'] as const), ...readPagination(page, pageSize) })));
   }
 
   @Post('events/:eventId/payout-requests')
@@ -199,7 +207,7 @@ export class OrganizerController {
   @Get('payout-requests')
   async payoutRequests(@Req() request: Request, @Query('page') page?: string, @Query('pageSize') pageSize?: string, @Query('status') status?: string) {
     const profile = await requireActiveProfile(request, 'ORGANIZER');
-    return this.withDatabase((database) => pageOrganizerPayoutRequests({ database, organizerProfileId: profile.id, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PAID', 'CANCELLED'] as const), ...readPagination(page, pageSize) }));
+    return cachedScoped('organizer', [profile.id, 'payoutRequests', request.originalUrl], 10, () => this.withDatabase((database) => pageOrganizerPayoutRequests({ database, organizerProfileId: profile.id, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PAID', 'CANCELLED'] as const), ...readPagination(page, pageSize) })));
   }
 
   @Get('payout-requests/:payoutRequestId')

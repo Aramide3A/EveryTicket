@@ -25,7 +25,8 @@ export async function processPendingTicketDocuments({
   });
   const jobs = await database.ticketDocumentJob.findMany({
     where: { status: 'PENDING', OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
-    orderBy: { createdAt: 'asc' },
+    orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+    take: 100,
     select: {
       id: true,
       objectKey: true,

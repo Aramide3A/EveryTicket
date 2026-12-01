@@ -1,3 +1,4 @@
+import { cachedPublic } from '../cache/public-cache.js';
 import { BadRequestException, ConflictException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import type { PrismaClient } from '../generated/prisma/client.js';
 import { profileRoleFilter } from '../identity/current-profile.js';
@@ -14,7 +15,7 @@ export async function requireCarouselAdministrator(database: Pick<PrismaClient, 
 }
 
 export async function listPublicCarouselImages(database: PrismaClient, createDownloadUrl?: (image: { objectKey: string }) => Promise<string>) {
-  const images = await database.carouselImage.findMany({ where: { status: 'READY' }, orderBy, select: { id: true, objectKey: true, publicUrl: true, altText: true, eyebrow: true, headline: true, copy: true, ctaLabel: true, ctaHref: true } });
+  const images = await cachedPublic('carousel', 60, () => database.carouselImage.findMany({ where: { status: 'READY' }, orderBy, select: { id: true, objectKey: true, publicUrl: true, altText: true, eyebrow: true, headline: true, copy: true, ctaLabel: true, ctaHref: true } }));
   return Promise.all(images.map(async ({ objectKey, ...image }) => ({
     ...image,
     publicUrl: createDownloadUrl ? await createDownloadUrl({ objectKey }) : image.publicUrl,

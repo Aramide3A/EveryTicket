@@ -49,7 +49,6 @@ export class CheckoutController {
     return withDatabase({
       unavailableMessage: 'checkout is not configured',
       callback: async (database) => {
-        await quoteCheckout({ database, eventId: input.eventId, items: input.items, now, holdTtlMs: 10 * 60 * 1000 });
         const secretKey = process.env.PAYSTACK_SECRET_KEY;
         const order = await createCheckoutOrder({
           database,

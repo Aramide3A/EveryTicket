@@ -545,11 +545,13 @@ model PaymentAttempt {
   status               PaymentAttemptStatus @default(INITIALIZED)
   failureDetail        String?
   initializedAt        DateTime?
+  reconcileAfter       DateTime?
   verifiedAt           DateTime?
   createdAt            DateTime             @default(now())
   order                Order                @relation(fields: [orderId], references: [id], onDelete: Restrict)
 
   @@index([orderId, status])
+  @@index([status, reconcileAfter, createdAt])
   @@map("payment_attempt")
 }
 
@@ -599,6 +601,7 @@ model RefundRequest {
   tickets                RefundRequestTicket[]
 
   @@index([organizerProfileId, requestedAt])
+  @@index([organizerProfileId, eventId, requestedAt])
   @@index([eventId, status])
   @@index([orderId, status])
   @@map("refund_request")
