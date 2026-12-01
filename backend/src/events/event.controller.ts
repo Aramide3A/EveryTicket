@@ -1,3 +1,4 @@
+import { cachedPublic, cachedScoped } from '../cache/public-cache.js';
 import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -24,14 +25,14 @@ export class EventController {
   @ApiBearerAuth('session')
   async ownedEvents(@Req() request: Request) {
     const profile = await requireActiveProfile(request, 'ORGANIZER');
-    return runEventDatabaseOperation((database) => database.event.findMany({
+    return cachedScoped('organizer', [profile.id, 'ownedEvents', request.originalUrl], 10, () => runEventDatabaseOperation((database) => database.event.findMany({
       where: { organizerProfileId: profile.id },
       orderBy: { createdAt: 'desc' },
       select: {
         id: true, title: true, slug: true, status: true, startAt: true, endAt: true,
         media: { where: { status: 'READY' }, orderBy: [{ isCover: 'desc' }, { position: 'asc' }, { createdAt: 'asc' }], select: { id: true, publicUrl: true, isCover: true } },
       },
-    }));
+    })));
   }
 
   @Get('organizer/events/page')
@@ -47,7 +48,7 @@ export class EventController {
     @Query('dateTo') dateTo?: string,
   ) {
     const profile = await requireActiveProfile(request, 'ORGANIZER');
-    return runEventDatabaseOperation((database) => pageOwnedEvents({
+    return cachedScoped('organizer', [profile.id, 'pagedOwnedEvents', request.originalUrl], 10, () => runEventDatabaseOperation((database) => pageOwnedEvents({
       database,
       organizerProfileId: profile.id,
       query,
@@ -56,7 +57,7 @@ export class EventController {
       dateFrom: readOptionalQueryDate(dateFrom, 'dateFrom'),
       dateTo: readOptionalQueryDate(dateTo, 'dateTo', true),
       ...readPagination(page, pageSize),
-    }));
+    })));
   }
 
   @Get('organizer/events/:eventId')
@@ -84,13 +85,13 @@ export class EventController {
   @Get('categories')
   @ApiOperation({ summary: 'List public event categories' })
   async categories() {
-    return runEventDatabaseOperation((database) => database.eventCategory.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true, slug: true } }));
+    return cachedPublic('categories', 60, () => runEventDatabaseOperation((database) => database.eventCategory.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true, slug: true } })));
   }
 
   @Get('ticket-categories')
   @ApiOperation({ summary: 'List reusable ticket-type templates' })
   async ticketCategories() {
-    return runEventDatabaseOperation((database) => database.ticketCategoryTemplate.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true, slug: true, description: true } }));
+    return cachedPublic('ticket-categories', 60, () => runEventDatabaseOperation((database) => database.ticketCategoryTemplate.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true, slug: true, description: true } })));
   }
 
   @Get('events')

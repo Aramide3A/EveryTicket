@@ -1,3 +1,5 @@
+import { consumeSharedRateLimit } from './cache/public-cache.js';
+import { CacheInvalidationInterceptor } from './cache/invalidate-interceptor.js';
 import { INestApplication } from '@nestjs/common';
 import type { CustomOrigin } from '@nestjs/common/interfaces/external/cors-options.interface.js';
 import { NestFactory } from '@nestjs/core';
@@ -11,6 +13,10 @@ import { trustedOrigins } from './identity/trusted-origins.js';
 export async function createApi(): Promise<INestApplication> {
   const app = await NestFactory.create(AppModule, { logger: false, rawBody: true });
   app.setGlobalPrefix('api/v1');
+  const trustedProxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
+  if (!Number.isSafeInteger(trustedProxyHops) || trustedProxyHops < 0) throw new Error('TRUST_PROXY_HOPS must be a nonnegative integer');
+  if (trustedProxyHops > 0) app.getHttpAdapter().getInstance().set('trust proxy', trustedProxyHops);
+  app.useGlobalInterceptors(new CacheInvalidationInterceptor());
   const rateLimiter = createRequestRateLimiter();
 
   // Preserve the legacy application routes while the documented `/api/v1` surface
@@ -21,16 +27,12 @@ export async function createApi(): Promise<INestApplication> {
     }
     next();
   });
-  app.use((request: Request, response: Response, next: NextFunction) => {
+  app.use(async (request: Request, response: Response, next: NextFunction) => {
     const action = sensitiveAction(request);
     if (!action) return next();
     const { limit, windowMs } = readRequestRateLimit(process.env);
-    const result = rateLimiter.consume({
-      action,
-      identity: request.ip || request.socket.remoteAddress || 'unknown',
-      limit,
-      windowMs,
-    });
+    const identity = request.ip || request.socket.remoteAddress || 'unknown';
+    const result = await consumeSharedRateLimit(action, identity, limit, windowMs) ?? rateLimiter.consume({ action, identity, limit, windowMs });
     if (result.allowed) return next();
     response.setHeader('retry-after', result.retryAfterSeconds.toString());
     response.status(429).json({ statusCode: 429, error: 'Too Many Requests', message: 'request rate limit exceeded' });

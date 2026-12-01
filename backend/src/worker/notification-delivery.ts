@@ -2,7 +2,7 @@ import type { PrismaClient } from '../generated/prisma/client.js';
 import { encodeEmailPayload, renderNotificationEmail } from './email-templates.js';
 
 export type EmailAttachment = { filename: string; content: Uint8Array; contentType: 'application/pdf' };
-export type EmailMessage = { to: string; subject: string; text: string; html?: string; attachments?: EmailAttachment[] };
+export type EmailMessage = { idempotencyKey?: string; to: string; subject: string; text: string; html?: string; attachments?: EmailAttachment[] };
 export type EmailSender = { send(message: EmailMessage): Promise<void> };
 export type PrivateTicketStore = { getPrivatePdf(input: { objectKey: string }): Promise<Uint8Array> };
 
@@ -14,8 +14,8 @@ export async function deliverPendingNotifications({
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw new RangeError('maxAttempts must be a positive integer');
   await database.notificationJob.updateMany({ where: { status: 'SENDING', updatedAt: { lt: new Date(now.getTime() - 5 * 60_000) } }, data: { status: 'PENDING' } });
   const jobs = await database.notificationJob.findMany({
-    where: { status: 'PENDING', attempts: { lt: maxAttempts } }, orderBy: { createdAt: 'asc' },
-    select: { id: true, orderId: true, type: true, recipientEmail: true, content: true, attempts: true },
+    where: { status: 'PENDING', attempts: { lt: maxAttempts }, OR: [{ attempts: 0 }, { updatedAt: { lte: new Date(now.getTime() - 60_000) } }] }, orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }], take: 100,
+    select: { id: true, idempotencyKey: true, orderId: true, type: true, recipientEmail: true, content: true, attempts: true },
   });
   let sent = 0; let retried = 0; let failed = 0; let deferred = 0;
   for (const job of jobs) {
@@ -31,7 +31,7 @@ export async function deliverPendingNotifications({
         continue;
       }
       const message = notificationMessage({ type: job.type, to: job.recipientEmail, content, publicAppUrl });
-      await sender.send({ ...message, ...(attachments?.length ? { attachments } : {}) });
+      await sender.send({ ...message, idempotencyKey: job.idempotencyKey, ...(attachments?.length ? { attachments } : {}) });
       await database.notificationJob.update({ where: { id: job.id }, data: { status: 'SENT', attempts: job.attempts + 1, sentAt: now, failureDetail: null } });
       sent += 1;
     } catch (error) {

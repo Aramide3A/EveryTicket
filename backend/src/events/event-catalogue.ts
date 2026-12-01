@@ -1,3 +1,4 @@
+import { cachedScoped } from '../cache/public-cache.js';
 import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import { profileRoleFilter } from '../identity/current-profile.js';
 import { encodeEmailPayload } from '../worker/email-templates.js';
@@ -169,6 +170,7 @@ export async function listPublicEvents({
 }): Promise<{ items: Array<{ id: string; slug: string; title: string; description: string; city: string; state: string; venue: string; startAt: Date; endAt: Date; category: { name: string; slug: string }; organizer: { name: string }; media: Array<{ id: string; publicUrl: string; isCover: boolean }>; availableTickets: number }>; page: number; total: number }> {
   if (!Number.isSafeInteger(page) || page < 1) throw new RangeError('page is invalid');
   if (!['upcoming', 'featured', 'popular'].includes(sort)) throw new RangeError('event sort is invalid');
+  return database.$transaction(async (database) => {
   const where = {
     status: 'PUBLISHED' as const,
     organizer: { status: 'ACTIVE' as const, ...profileRoleFilter('ORGANIZER') },
@@ -205,15 +207,18 @@ export async function listPublicEvents({
         ticketTypes: {
           where: { isActive: true },
           select: {
+            id: true,
             capacity: true,
-            tickets: { where: { status: 'ACTIVE' }, select: { id: true } },
-            holds: { where: { expiresAt: { gt: now } }, select: { quantity: true } },
+            _count: { select: { tickets: { where: { status: 'ACTIVE' } } } },
           },
         },
       },
     }),
     database.event.count({ where }),
   ]);
+  const ticketTypeIds = items.flatMap((event) => event.ticketTypes.map((ticketType) => ticketType.id));
+  const held = ticketTypeIds.length ? await database.inventoryHold.groupBy({ by: ['ticketTypeId'], where: { ticketTypeId: { in: ticketTypeIds }, expiresAt: { gt: now } }, _sum: { quantity: true } }) : [];
+  const holdsByType = new Map(held.map((entry) => [entry.ticketTypeId, entry._sum.quantity ?? 0]));
   return {
     items: items.map((event) => ({
       id: event.id,
@@ -228,11 +233,12 @@ export async function listPublicEvents({
       category: event.category,
       organizer: { name: event.organizer.user.name },
       media: event.media,
-      availableTickets: event.ticketTypes.reduce((totalAvailable, ticketType) => totalAvailable + Math.max(0, ticketType.capacity - ticketType.tickets.length - ticketType.holds.reduce((sum, hold) => sum + hold.quantity, 0)), 0),
+      availableTickets: event.ticketTypes.reduce((totalAvailable, ticketType) => totalAvailable + Math.max(0, ticketType.capacity - ticketType._count.tickets - (holdsByType.get(ticketType.id) ?? 0)), 0),
     })),
     page,
     total,
   };
+  }, { isolationLevel: 'RepeatableRead' });
 }
 
 export async function getPublicEvent({
@@ -244,25 +250,39 @@ export async function getPublicEvent({
   slug: string;
   now?: Date;
 }): Promise<{ id: string; slug: string; title: string; description: string; city: string; state: string; venue: string; address: string; timeZone: string; startAt: Date; endAt: Date; category: { name: string; slug: string }; organizer: { name: string }; media: Array<{ id: string; publicUrl: string; isCover: boolean }>; ticketTypes: Array<{ id: string; name: string; description: string | null; priceKobo: number; salesStartAt: Date | null; salesEndAt: Date | null; maxPerOrder: number | null; availableTickets: number }> } | null> {
+  const snapshot = await database.$transaction(async (database) => {
   const event = await database.event.findFirst({
     where: { OR: [{ slug }, { id: slug }], status: 'PUBLISHED', organizer: { status: 'ACTIVE', ...profileRoleFilter('ORGANIZER') }, startAt: { gt: now } },
-    select: { id: true, slug: true, title: true, description: true, city: true, state: true, venue: true, address: true, timeZone: true, startAt: true, endAt: true, category: { select: { name: true, slug: true } }, organizer: { select: { user: { select: { name: true } } } }, media: { where: { status: 'READY' }, orderBy: [{ isCover: 'desc' }, { position: 'asc' }, { createdAt: 'asc' }], select: { id: true, publicUrl: true, isCover: true } }, ticketTypes: { where: { isActive: true }, orderBy: { priceKobo: 'asc' }, select: { id: true, name: true, description: true, priceKobo: true, salesStartAt: true, salesEndAt: true, maxPerOrder: true, capacity: true, tickets: { where: { status: 'ACTIVE' }, select: { id: true } }, holds: { where: { expiresAt: { gt: now } }, select: { quantity: true } } } } },
+    select: { id: true, startAt: true, endAt: true, ticketTypes: { where: { isActive: true }, orderBy: { priceKobo: 'asc' }, select: { id: true, name: true, description: true, priceKobo: true, salesStartAt: true, salesEndAt: true, maxPerOrder: true, capacity: true, _count: { select: { tickets: { where: { status: 'ACTIVE' } } } } } } },
   });
-  return event ? {
+  if (!event) return null;
+  const ticketTypeIds = event?.ticketTypes.map((ticketType) => ticketType.id) ?? [];
+  const held = ticketTypeIds.length ? await database.inventoryHold.groupBy({ by: ['ticketTypeId'], where: { ticketTypeId: { in: ticketTypeIds }, expiresAt: { gt: now } }, _sum: { quantity: true } }) : [];
+  return { event, held };
+  }, { isolationLevel: 'RepeatableRead' });
+  if (!snapshot) return null;
+  const { event, held } = snapshot;
+  const metadata = await cachedScoped('public-events', ['detail', event.id], 30, () => database.event.findUniqueOrThrow({
+    where: { id: event.id },
+    select: { slug: true, title: true, description: true, city: true, state: true, venue: true, address: true, timeZone: true, category: { select: { name: true, slug: true } }, organizer: { select: { user: { select: { name: true } } } }, media: { where: { status: 'READY' }, orderBy: [{ isCover: 'desc' }, { position: 'asc' }, { createdAt: 'asc' }], select: { id: true, publicUrl: true, isCover: true } } },
+  }));
+
+  const holdsByType = new Map(held.map((entry) => [entry.ticketTypeId, entry._sum.quantity ?? 0]));
+  return {
     id: event.id,
-    slug: event.slug,
-    title: event.title,
-    description: event.description,
-    city: event.city,
-    state: event.state,
-    venue: event.venue,
-    address: event.address,
-    timeZone: event.timeZone,
+    slug: metadata.slug,
+    title: metadata.title,
+    description: metadata.description,
+    city: metadata.city,
+    state: metadata.state,
+    venue: metadata.venue,
+    address: metadata.address,
+    timeZone: metadata.timeZone,
     startAt: event.startAt,
     endAt: event.endAt,
-    category: event.category,
-    organizer: { name: event.organizer.user.name },
-    media: event.media,
+    category: metadata.category,
+    organizer: { name: metadata.organizer.user.name },
+    media: metadata.media,
     ticketTypes: event.ticketTypes.map((ticketType) => ({
       id: ticketType.id,
       name: ticketType.name,
@@ -271,9 +291,9 @@ export async function getPublicEvent({
       salesStartAt: ticketType.salesStartAt,
       salesEndAt: ticketType.salesEndAt,
       maxPerOrder: ticketType.maxPerOrder,
-      availableTickets: Math.max(0, ticketType.capacity - ticketType.tickets.length - ticketType.holds.reduce((sum, hold) => sum + hold.quantity, 0)),
+      availableTickets: Math.max(0, ticketType.capacity - ticketType._count.tickets - (holdsByType.get(ticketType.id) ?? 0)),
     })),
-  } : null;
+  };
 }
 
 export async function updateOwnedEvent({

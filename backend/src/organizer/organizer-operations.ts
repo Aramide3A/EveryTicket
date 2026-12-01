@@ -32,45 +32,47 @@ export async function getOrganizerDashboard({
   salesTrend: Array<{ date: string; ticketQuantity: number; ticketSubtotalKobo: number; totalPaidKobo: number }>;
 }> {
   const event = await requireOwnedEvent(database, organizerProfileId, eventId);
-  const [orders, ticketTypes, ticketCheckIns, guestCheckIns, refunds, payouts] = await Promise.all([
-    database.order.findMany({ where: { eventId, status: 'PAID' }, select: { ticketSubtotalKobo: true, platformFeeKobo: true, totalKobo: true, paidAt: true, tickets: { select: { id: true } } } }),
+  const [orders, ticketTypes, ticketGroups, ticketCheckIns, guestCheckIns, refunds, payouts] = await Promise.all([
+    database.order.findMany({ where: { eventId, status: 'PAID' }, select: { ticketSubtotalKobo: true, platformFeeKobo: true, totalKobo: true, paidAt: true, _count: { select: { tickets: true } } } }),
     database.ticketType.findMany({
       where: { eventId },
-      select: { id: true, name: true, capacity: true, tickets: { where: { order: { status: 'PAID' } }, select: { priceKobo: true } } },
+      select: { id: true, name: true, capacity: true },
       orderBy: { createdAt: 'asc' },
     }),
+    database.ticket.groupBy({ by: ['ticketTypeId'], where: { eventId, order: { status: 'PAID' } }, _count: { _all: true }, _sum: { priceKobo: true } }),
     database.checkIn.count({ where: { eventId, ticketId: { not: null } } }),
     database.checkIn.count({ where: { eventId, guestId: { not: null } } }),
-    database.refundRequest.findMany({
+    database.refundRequest.aggregate({
       where: { eventId, status: { in: ['REQUESTED', 'APPROVED', 'PROCESSING', 'PROCESSED'] } },
-      select: { ticketRefundKobo: true, totalRefundKobo: true },
+      _sum: { ticketRefundKobo: true, totalRefundKobo: true },
     }),
-    database.payoutRequest.findMany({
+    database.payoutRequest.aggregate({
       where: { eventId, status: { in: ['REQUESTED', 'APPROVED', 'PAID'] } },
-      select: { requestedAmountKobo: true },
+      _sum: { requestedAmountKobo: true },
     }),
   ]);
   const ticketSubtotalKobo = orders.reduce((total, order) => total + order.ticketSubtotalKobo, 0);
   const platformFeeKobo = orders.reduce((total, order) => total + order.platformFeeKobo, 0);
   const totalPaidKobo = orders.reduce((total, order) => total + order.totalKobo, 0);
+  const groupByType = new Map(ticketGroups.map((group) => [group.ticketTypeId, group]));
   const salesByTicketType = ticketTypes.map((ticketType) => ({
     ticketTypeId: ticketType.id,
     name: ticketType.name,
-    quantity: ticketType.tickets.length,
-    ticketSubtotalKobo: ticketType.tickets.reduce((total, ticket) => total + ticket.priceKobo, 0),
+    quantity: groupByType.get(ticketType.id)?._count._all ?? 0,
+    ticketSubtotalKobo: groupByType.get(ticketType.id)?._sum.priceKobo ?? 0,
   }));
   const confirmedTicketsSold = salesByTicketType.reduce((total, ticketType) => total + ticketType.quantity, 0);
-  const remainingCapacity = ticketTypes.reduce((total, ticketType) => total + Math.max(ticketType.capacity - ticketType.tickets.length, 0), 0);
-  const refundsRecordedKobo = refunds.reduce((total, refund) => total + refund.totalRefundKobo, 0);
-  const reservedTicketRefundKobo = refunds.reduce((total, refund) => total + refund.ticketRefundKobo, 0);
-  const reservedPayoutKobo = payouts.reduce((total, payout) => total + payout.requestedAmountKobo, 0);
+  const remainingCapacity = ticketTypes.reduce((total, ticketType) => total + Math.max(ticketType.capacity - (groupByType.get(ticketType.id)?._count._all ?? 0), 0), 0);
+  const refundsRecordedKobo = refunds._sum.totalRefundKobo ?? 0;
+  const reservedTicketRefundKobo = refunds._sum.ticketRefundKobo ?? 0;
+  const reservedPayoutKobo = payouts._sum.requestedAmountKobo ?? 0;
   const payableKobo = Math.max(ticketSubtotalKobo - reservedTicketRefundKobo - reservedPayoutKobo, 0);
   const trend = new Map<string, { ticketQuantity: number; ticketSubtotalKobo: number; totalPaidKobo: number }>();
   for (const order of orders) {
     if (!order.paidAt) continue;
     const date = order.paidAt.toISOString().slice(0, 10);
     const current = trend.get(date) ?? { ticketQuantity: 0, ticketSubtotalKobo: 0, totalPaidKobo: 0 };
-    current.ticketQuantity += order.tickets.length;
+    current.ticketQuantity += order._count.tickets;
     current.ticketSubtotalKobo += order.ticketSubtotalKobo;
     current.totalPaidKobo += order.totalKobo;
     trend.set(date, current);
@@ -126,20 +128,20 @@ export async function getOrganizerOverview({
     database.event.count({ where: { ...eventScope, status: 'PUBLISHED' } }),
     database.order.findMany({
       where: { status: 'PAID', paidAt, event: eventScope },
-      select: { paidAt: true, ticketSubtotalKobo: true, tickets: { select: { id: true } } },
+      select: { paidAt: true, ticketSubtotalKobo: true, _count: { select: { tickets: true } } },
     }),
     database.ticket.count({ where: { order: { status: 'PAID' }, event: { ...eventScope, startAt: { gt: now } } } }),
-    database.order.findMany({
+    database.order.aggregate({
       where: { status: 'PAID', event: { ...eventScope, endAt: { lte: now } } },
-      select: { ticketSubtotalKobo: true },
+      _sum: { ticketSubtotalKobo: true },
     }),
-    database.refundRequest.findMany({
+    database.refundRequest.aggregate({
       where: { status: { in: [...ACTIVE_REFUND_STATUSES] }, event: { ...eventScope, endAt: { lte: now } } },
-      select: { ticketRefundKobo: true },
+      _sum: { ticketRefundKobo: true },
     }),
-    database.payoutRequest.findMany({
+    database.payoutRequest.aggregate({
       where: { status: { in: ['REQUESTED', 'APPROVED', 'PAID'] }, event: { ...eventScope, endAt: { lte: now } } },
-      select: { requestedAmountKobo: true },
+      _sum: { requestedAmountKobo: true },
     }),
   ]);
   const salesTrend = new Map<string, { ticketQuantity: number; ticketSubtotalKobo: number }>();
@@ -147,17 +149,17 @@ export async function getOrganizerOverview({
     if (!order.paidAt) continue;
     const date = order.paidAt.toISOString().slice(0, 10);
     const point = salesTrend.get(date) ?? { ticketQuantity: 0, ticketSubtotalKobo: 0 };
-    point.ticketQuantity += order.tickets.length;
+    point.ticketQuantity += order._count.tickets;
     point.ticketSubtotalKobo += order.ticketSubtotalKobo;
     salesTrend.set(date, point);
   }
-  const completedSalesKobo = completedOrders.reduce((total, order) => total + order.ticketSubtotalKobo, 0);
-  const reservedRefundsKobo = refunds.reduce((total, refund) => total + refund.ticketRefundKobo, 0);
-  const reservedPayoutsKobo = payouts.reduce((total, payout) => total + payout.requestedAmountKobo, 0);
+  const completedSalesKobo = completedOrders._sum.ticketSubtotalKobo ?? 0;
+  const reservedRefundsKobo = refunds._sum.ticketRefundKobo ?? 0;
+  const reservedPayoutsKobo = payouts._sum.requestedAmountKobo ?? 0;
   return {
     totalEvents,
     liveEvents,
-    confirmedTickets: periodOrders.reduce((total, order) => total + order.tickets.length, 0),
+    confirmedTickets: periodOrders.reduce((total, order) => total + order._count.tickets, 0),
     grossTicketSalesKobo: periodOrders.reduce((total, order) => total + order.ticketSubtotalKobo, 0),
     upcomingAttendees,
     availablePayoutKobo: Math.max(completedSalesKobo - reservedRefundsKobo - reservedPayoutsKobo, 0),
@@ -273,10 +275,11 @@ export async function getOrganizerOrderRefundInputs({
   database: PrismaClient;
   organizerProfileId: string;
   orderId: string;
-}): Promise<{ id: string; reference: string; buyerName: string; buyerEmail: string; status: string; maxPlatformFeeRefundKobo: number; tickets: Array<{ id: string; holderName: string; holderEmail: string; ticketTypeName: string; priceKobo: number; eligible: boolean; maxTicketRefundKobo: number }> }> {
+}): Promise<{ eventId: string; id: string; reference: string; buyerName: string; buyerEmail: string; status: string; maxPlatformFeeRefundKobo: number; tickets: Array<{ id: string; holderName: string; holderEmail: string; ticketTypeName: string; priceKobo: number; eligible: boolean; maxTicketRefundKobo: number }> }> {
   const order = await database.order.findFirst({
     where: { id: orderId, status: 'PAID', event: { organizerProfileId, organizer: { status: 'ACTIVE', ...profileRoleFilter('ORGANIZER') } } },
     select: {
+      eventId: true,
       id: true,
       reference: true,
       buyerName: true,
@@ -290,6 +293,7 @@ export async function getOrganizerOrderRefundInputs({
   if (!order) throw new Error('order is unavailable to this organizer');
   const reservedPlatformFeeKobo = order.refundRequests.reduce((total, refund) => total + refund.platformFeeRefundKobo, 0);
   return {
+    eventId: order.eventId,
     id: order.id,
     reference: order.reference,
     buyerName: order.buyerName,
@@ -429,10 +433,11 @@ export async function getOrganizerRefundRequest({
   database: PrismaClient;
   organizerProfileId: string;
   refundRequestId: string;
-}): Promise<{ id: string; orderId: string; reason: string; status: string; ticketRefundKobo: number; platformFeeRefundKobo: number; totalRefundKobo: number; maxTicketRefundKobo: number; maxPlatformFeeRefundKobo: number; permittedActions: Array<'UPDATE' | 'CANCEL'>; tickets: Array<{ id: string; holderName: string; ticketTypeName: string; priceKobo: number }> }> {
+}): Promise<{ eventId: string; id: string; orderId: string; reason: string; status: string; ticketRefundKobo: number; platformFeeRefundKobo: number; totalRefundKobo: number; maxTicketRefundKobo: number; maxPlatformFeeRefundKobo: number; permittedActions: Array<'UPDATE' | 'CANCEL'>; tickets: Array<{ id: string; holderName: string; ticketTypeName: string; priceKobo: number }> }> {
   const refund = await database.refundRequest.findFirst({
     where: { id: refundRequestId, organizerProfileId, organizer: { status: 'ACTIVE', ...profileRoleFilter('ORGANIZER') } },
     select: {
+      eventId: true,
       id: true,
       orderId: true,
       reason: true,
@@ -448,6 +453,7 @@ export async function getOrganizerRefundRequest({
   const tickets = refund.tickets.map(({ ticket }) => ticket);
   const reservedPlatformFeeKobo = refund.order.refundRequests.reduce((total, request) => total + request.platformFeeRefundKobo, 0);
   return {
+    eventId: refund.eventId,
     id: refund.id,
     orderId: refund.orderId,
     reason: refund.reason,
@@ -597,8 +603,8 @@ export async function listOrganizerRefundRequests({
   });
 }
 
-export async function pageOrganizerRefundRequests({ database, organizerProfileId, page, pageSize, skip, status }: { database: PrismaClient; organizerProfileId: string; page: number; pageSize: number; skip: number; status?: 'REQUESTED' | 'APPROVED' | 'REJECTED' | 'PROCESSING' | 'PROCESSED' | 'FAILED' | 'CANCELLED' }) {
-  const where = { organizerProfileId, ...(status ? { status } : {}), organizer: { status: 'ACTIVE' as const, ...profileRoleFilter('ORGANIZER') } };
+export async function pageOrganizerRefundRequests({ database, organizerProfileId, eventId, page, pageSize, skip, status }: { database: PrismaClient; organizerProfileId: string; eventId?: string; page: number; pageSize: number; skip: number; status?: 'REQUESTED' | 'APPROVED' | 'REJECTED' | 'PROCESSING' | 'PROCESSED' | 'FAILED' | 'CANCELLED' }) {
+  const where = { organizerProfileId, ...(eventId ? { eventId } : {}), ...(status ? { status } : {}), organizer: { status: 'ACTIVE' as const, ...profileRoleFilter('ORGANIZER') } };
   const select = { id: true, eventId: true, orderId: true, ticketRefundKobo: true, platformFeeRefundKobo: true, totalRefundKobo: true, status: true, requestedAt: true } as const;
   const [items, total] = await database.$transaction([database.refundRequest.findMany({ where, select, orderBy: { requestedAt: 'desc' }, skip, take: pageSize }), database.refundRequest.count({ where })]);
   return { items, page, pageSize, total };

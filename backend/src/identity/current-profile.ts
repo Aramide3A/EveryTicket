@@ -1,7 +1,7 @@
 import { ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import type { Request } from 'express';
 import type { ApplicationRole } from '../generated/prisma/client.js';
-import { createDatabaseClient } from '../persistence/prisma-client.js';
+import { getSharedDatabaseClient } from '../persistence/prisma-client.js';
 
 export async function requireActiveProfile(
   request: Request,
@@ -31,16 +31,14 @@ export async function findActiveProfile(
   if (!databaseUrl) {
     throw new ServiceUnavailableException('identity is not configured');
   }
-  const database = createDatabaseClient(databaseUrl);
-  try {
+  const database = getSharedDatabaseClient(databaseUrl);
+  {
     const profile = await database.applicationProfile.findUnique({
       where: { userId: session.user.id },
       select: { id: true, role: true, roles: true, status: true },
     });
     if (!profile || profile.status !== 'ACTIVE' || (role && !profileHasRole(profile, role))) return null;
     return profile;
-  } finally {
-    await database.$disconnect();
   }
 }
 

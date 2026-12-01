@@ -1,3 +1,5 @@
+import { cachedScoped } from '../cache/public-cache.js';
+import { invalidatePublic } from '../cache/public-cache.js';
 import { getAdministrationEvent, getAdministrationProfile, getAdministrationOrder, getAdministrationRefund, getAdministrationPayout, getAdministrationFeeRule, getAdministrationAuditLog } from './administration-details.js';
 import { AdminDetailResponse } from './administration-detail-docs.js';
 import { BadRequestException, Body, Controller, Get, Param, Patch, Post, Put, Query, Req, ServiceUnavailableException } from '@nestjs/common';
@@ -72,14 +74,14 @@ export class AdministrationController {
   @Get('summary')
   async summary(@Req() request: Request) {
     const profile = await requireActiveProfile(request, 'ADMIN');
-    return this.withDatabase((database) => getAdministrationSummary({ database, adminProfileId: profile.id }));
+    return cachedScoped('admin', [profile.id, 'summary', request.originalUrl], 10, () => this.withDatabase((database) => getAdministrationSummary({ database, adminProfileId: profile.id })));
   }
 
   @Get('events')
-  async events(@Req() request: Request, @Query('state') state?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async events(@Req() request: Request, @Query('q') query?: string, @Query('state') state?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
     if (state && !['DRAFT', 'PUBLISHED', 'SUSPENDED', 'CANCELLED'].includes(state)) throw new BadRequestException('state is invalid');
-    return this.withDatabase((database) => pageAdministrationEvents({ database, adminProfileId: profile.id, state: state as 'DRAFT' | 'PUBLISHED' | 'SUSPENDED' | 'CANCELLED' | undefined, ...readPagination(page, pageSize) }));
+    return cachedScoped('admin', [profile.id, 'events', request.originalUrl], 10, () => this.withDatabase((database) => pageAdministrationEvents({ database, adminProfileId: profile.id, query, state: state as 'DRAFT' | 'PUBLISHED' | 'SUSPENDED' | 'CANCELLED' | undefined, ...readPagination(page, pageSize) })));
   }
 
   @Post('events/:eventId/suspend')
@@ -104,15 +106,15 @@ export class AdministrationController {
   }
 
   @Get('users')
-  async users(@Req() request: Request, @Query('q') query?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async users(@Req() request: Request, @Query('role') role?: string, @Query('q') query?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
-    return this.withDatabase((database) => pageAdministrationProfiles({ database, adminProfileId: profile.id, query, ...readPagination(page, pageSize) }));
+    return cachedScoped('admin', [profile.id, 'users', request.originalUrl], 10, () => this.withDatabase((database) => pageAdministrationProfiles({ database, adminProfileId: profile.id, query, role: readOptionalEnum(role, ['CUSTOMER', 'ORGANIZER'] as const), ...readPagination(page, pageSize) })));
   }
 
   @Get('audit-logs')
-  async auditLogs(@Req() request: Request, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async auditLogs(@Req() request: Request, @Query('q') query?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
-    return this.withDatabase((database) => pageAuditLogs({ database, profileId: profile.id, role: 'ADMIN', ...readPagination(page, pageSize) }));
+    return cachedScoped('admin', [profile.id, 'auditLogs', request.originalUrl], 10, () => this.withDatabase((database) => pageAuditLogs({ database, profileId: profile.id, role: 'ADMIN', query, ...readPagination(page, pageSize) })));
   }
 
   @Get('categories')
@@ -124,7 +126,9 @@ export class AdministrationController {
   @Post('categories')
   async createCategory(@Req() request: Request, @Body() body: unknown) {
     const profile = await requireActiveProfile(request, 'ADMIN');
-    return this.withDatabase((database) => createEventCategory({ database, adminProfileId: profile.id, name: readString(body, 'name'), slug: readString(body, 'slug') }));
+    const result = await this.withDatabase((database) => createEventCategory({ database, adminProfileId: profile.id, name: readString(body, 'name'), slug: readString(body, 'slug') }));
+    await invalidatePublic('categories');
+    return result;
   }
 
   @Patch('categories/:categoryId')
@@ -134,7 +138,9 @@ export class AdministrationController {
     const name = optionalString(record.name, 'name');
     const slug = optionalString(record.slug, 'slug');
     if (name === undefined && slug === undefined) throw new BadRequestException('category changes are required');
-    return this.withDatabase((database) => updateEventCategory({ database, adminProfileId: profile.id, categoryId, name, slug }));
+    const result = await this.withDatabase((database) => updateEventCategory({ database, adminProfileId: profile.id, categoryId, name, slug }));
+    await invalidatePublic('categories');
+    return result;
   }
 
   @Post('users/:profileId/block')
@@ -165,13 +171,13 @@ export class AdministrationController {
   @Get('orders')
   async orders(@Req() request: Request, @Query('q') query?: string, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
-    return this.withDatabase((database) => pageAdministrationOrders({ database, adminProfileId: profile.id, query, status: readOptionalEnum(status, ['PENDING_PAYMENT', 'PAID', 'FAILED', 'CANCELLED', 'EXPIRED', 'PAID_NEEDS_RESOLUTION'] as const), ...readPagination(page, pageSize) }));
+    return cachedScoped('admin', [profile.id, 'orders', request.originalUrl], 10, () => this.withDatabase((database) => pageAdministrationOrders({ database, adminProfileId: profile.id, query, status: readOptionalEnum(status, ['PENDING_PAYMENT', 'PAID', 'FAILED', 'CANCELLED', 'EXPIRED', 'PAID_NEEDS_RESOLUTION'] as const), ...readPagination(page, pageSize) })));
   }
 
   @Get('refund-requests')
-  async refunds(@Req() request: Request, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async refunds(@Req() request: Request, @Query('q') query?: string, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
-    return this.withDatabase((database) => pageAdministrationRefundRequests({ database, adminProfileId: profile.id, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PROCESSING', 'PROCESSED', 'FAILED', 'CANCELLED'] as const), ...readPagination(page, pageSize) }));
+    return cachedScoped('admin', [profile.id, 'refunds', request.originalUrl], 10, () => this.withDatabase((database) => pageAdministrationRefundRequests({ database, adminProfileId: profile.id, query, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PROCESSING', 'PROCESSED', 'FAILED', 'CANCELLED'] as const), ...readPagination(page, pageSize) })));
   }
 
   @Post('refund-requests/:refundRequestId/approve')
@@ -208,9 +214,9 @@ export class AdministrationController {
   }
 
   @Get('payout-requests')
-  async payouts(@Req() request: Request, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async payouts(@Req() request: Request, @Query('q') query?: string, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
-    return this.withDatabase((database) => pageAdministrationPayoutRequests({ database, adminProfileId: profile.id, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PAID', 'CANCELLED'] as const), ...readPagination(page, pageSize) }));
+    return cachedScoped('admin', [profile.id, 'payouts', request.originalUrl], 10, () => this.withDatabase((database) => pageAdministrationPayoutRequests({ database, adminProfileId: profile.id, query, status: readOptionalEnum(status, ['REQUESTED', 'APPROVED', 'REJECTED', 'PAID', 'CANCELLED'] as const), ...readPagination(page, pageSize) })));
   }
 
   @Post('payout-requests/:payoutRequestId/approve')

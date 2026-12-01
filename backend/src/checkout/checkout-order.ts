@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { PrismaClient } from '../generated/prisma/client.js';
 import { assertEventCheckoutEligibility } from './checkout-eligibility.js';
 import { calculateCheckoutQuote } from './quote.js';
@@ -39,9 +40,6 @@ export async function createCheckoutOrder({
   if (holdExpiresAt <= now) {
     throw new RangeError('hold expiry must be in the future');
   }
-  if (new Set(items.map(({ ticketTypeId }) => ticketTypeId)).size !== items.length) {
-    throw new RangeError('each ticket type may appear only once');
-  }
 
   return database.$transaction(async (transaction) => {
     const event = await transaction.event.findFirst({
@@ -53,9 +51,10 @@ export async function createCheckoutOrder({
       select: { id: true, startAt: true },
     });
     if (!event) {
-      throw new Error('event is unavailable for checkout');
+      throw new NotFoundException('event is unavailable for checkout');
     }
-    assertEventCheckoutEligibility({ startAt: event.startAt, now });
+    try { assertEventCheckoutEligibility({ startAt: event.startAt, now }); }
+    catch { throw new ConflictException('event sales are unavailable'); }
 
     const feeRule = await transaction.platformFeeRule.findFirst({
       where: {
@@ -72,27 +71,27 @@ export async function createCheckoutOrder({
       },
     });
     if (!feeRule) {
-      throw new Error('no active platform fee rule');
+      throw new ServiceUnavailableException('no active platform fee rule');
     }
 
     const ticketTypes = await transaction.ticketType.findMany({
       where: { id: { in: items.map(({ ticketTypeId }) => ticketTypeId) }, eventId, isActive: true },
       select: { id: true, name: true, priceKobo: true, capacity: true, maxPerOrder: true, salesStartAt: true, salesEndAt: true },
     });
-    if (ticketTypes.length !== items.length) {
-      throw new Error('one or more ticket types are unavailable');
+    if (ticketTypes.length !== items.length || new Set(items.map(({ ticketTypeId }) => ticketTypeId)).size !== items.length) {
+      throw new NotFoundException('one or more ticket types are unavailable');
     }
     const ticketTypeById = new Map(ticketTypes.map((ticketType) => [ticketType.id, ticketType]));
     for (const item of items) {
       if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0) {
-        throw new RangeError('quantity must be a positive safe integer');
+        throw new ConflictException('ticket quantity is unavailable');
       }
       const ticketType = ticketTypeById.get(item.ticketTypeId);
       if (!ticketType || (ticketType.maxPerOrder !== null && item.quantity > ticketType.maxPerOrder)) {
-        throw new Error('ticket quantity is unavailable');
+        throw new ConflictException('ticket quantity is unavailable');
       }
       if ((ticketType.salesStartAt && ticketType.salesStartAt > now) || (ticketType.salesEndAt && ticketType.salesEndAt <= now)) {
-        throw new Error('ticket sales are unavailable');
+        throw new ConflictException('ticket quantity is unavailable');
       }
     }
 
@@ -105,18 +104,23 @@ export async function createCheckoutOrder({
       chargePlatformFeeOnFreeOrder: feeRule.appliesToFreeOrder,
     });
 
-    for (const item of [...items].sort((left, right) => left.ticketTypeId.localeCompare(right.ticketTypeId))) {
+    const sortedItems = [...items].sort((left, right) => left.ticketTypeId.localeCompare(right.ticketTypeId));
+    for (const item of sortedItems) {
+      await transaction.$queryRaw`SELECT id FROM ticket_type WHERE id = ${item.ticketTypeId} FOR UPDATE`;
+    }
+    const [{ checkedAt }] = await transaction.$queryRaw<{ checkedAt: Date }[]>`SELECT clock_timestamp() AS "checkedAt"`;
+    if (holdExpiresAt <= checkedAt) throw new ConflictException('inventory hold expired before checkout completed');
+    for (const item of sortedItems) {
       const availability = await transaction.$queryRaw<{ capacity: number; held: number; issued: number }[]>`
         SELECT ticket_type.capacity,
-          COALESCE((SELECT SUM(quantity) FROM inventory_hold WHERE "ticketTypeId" = ticket_type.id AND "expiresAt" > ${now}), 0)::INTEGER AS held,
+          COALESCE((SELECT SUM(quantity) FROM inventory_hold WHERE "ticketTypeId" = ticket_type.id AND "expiresAt" > ${checkedAt}), 0)::INTEGER AS held,
           COALESCE((SELECT COUNT(*) FROM ticket WHERE "ticketTypeId" = ticket_type.id AND status = 'ACTIVE'), 0)::INTEGER AS issued
         FROM ticket_type
         WHERE ticket_type.id = ${item.ticketTypeId}
-        FOR UPDATE
       `;
       const ticketType = availability[0];
       if (!ticketType || ticketType.held + ticketType.issued + item.quantity > ticketType.capacity) {
-        throw new Error('inventory is unavailable');
+        throw new ConflictException('inventory is unavailable');
       }
     }
 

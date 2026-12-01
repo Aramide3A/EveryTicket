@@ -1,6 +1,7 @@
+import { invalidatePublic } from './cache/public-cache.js';
 import { cleanupCarouselImages } from './media/carousel-operations.js';
 import { Queue, Worker } from 'bullmq';
-import { createDatabaseClient } from './persistence/prisma-client.js';
+import { createDatabaseClient, getSharedDatabaseClient } from './persistence/prisma-client.js';
 import { reconcilePendingPayments } from './payments/payment-lifecycle.js';
 import { createPaystackGateway } from './payments/paystack-gateway.js';
 import { readPaymentReconciliationInterval } from './payments/reconciliation-config.js';
@@ -16,12 +17,7 @@ import { scheduleRecurringWork } from './worker/worker-schedule.js';
 export async function startWorker(environment: NodeJS.ProcessEnv): Promise<{ close(): Promise<void> }> {
   const config = readWorkerConfig(environment);
   async function withDatabase<T>(callback: (database: ReturnType<typeof createDatabaseClient>) => Promise<T>): Promise<T> {
-    const database = createDatabaseClient(config.databaseUrl);
-    try {
-      return await callback(database);
-    } finally {
-      await database.$disconnect();
-    }
+    return callback(getSharedDatabaseClient(config.databaseUrl));
   }
   const connection = { url: config.redisUrl, maxRetriesPerRequest: null };
   const queue = new Queue('everythingticket-worker', { connection });
@@ -29,10 +25,12 @@ export async function startWorker(environment: NodeJS.ProcessEnv): Promise<{ clo
   const sender = createResendEmailSender({ config: config.resend });
   const objectStore = createR2ObjectStore({ config: config.r2 });
 
-  const worker = new Worker('everythingticket-worker', async (job) => executeWorkerJob({
+  const worker = new Worker('everythingticket-worker', async (job) => {
+    let shouldInvalidateFinance = false;
+    const result = await executeWorkerJob({
     name: job.name,
     handlers: {
-      reconcilePayments: async () => withDatabase((database) => reconcilePendingPayments({ database, gateway, now: new Date() }).then(() => undefined)),
+      reconcilePayments: async () => withDatabase(async (database) => { const outcome = await reconcilePendingPayments({ database, gateway, now: new Date() }); shouldInvalidateFinance = outcome.checked > 0; }),
       deliverNotifications: async () => withDatabase((database) => deliverPendingNotifications({ database, sender, ticketStore: objectStore, publicAppUrl: config.publicAppUrl, now: new Date(), maxAttempts: config.notificationMaxAttempts }).then(() => undefined)),
       generateTicketDocuments: async () => withDatabase((database) => processPendingTicketDocuments({ database, objectStore, ticketCredentialSecret: config.admissionTokenSecret, now: new Date() }).then(() => undefined)),
       removeExpiredMedia: async () => withDatabase(async (database) => {
@@ -44,7 +42,10 @@ export async function startWorker(environment: NodeJS.ProcessEnv): Promise<{ clo
         if (failures.length) throw new AggregateError(failures, 'media cleanup failed');
       }),
     },
-  }), { connection });
+  });
+    if (shouldInvalidateFinance) await Promise.all([invalidatePublic('admin'), invalidatePublic('organizer')]);
+    return result;
+  }, { connection });
 
   worker.on('failed', (job, error) => {
     console.error(JSON.stringify({ level: 'error', message: 'worker job failed', jobName: job?.name, jobId: job?.id, error: error.message }));

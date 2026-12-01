@@ -1,9 +1,10 @@
+import { closePublicCache } from './cache/public-cache.js';
 import 'dotenv/config';
 import 'reflect-metadata';
 import { createApi } from './api.js';
 import { startApplication } from './application-startup.js';
 import { readRuntimeConfig } from './config/runtime-config.js';
-import { createDatabaseClient } from './persistence/prisma-client.js';
+import { createDatabaseClient, disconnectSharedDatabaseClients } from './persistence/prisma-client.js';
 import { startWorker } from './worker.js';
 
 const config = readRuntimeConfig(process.env);
@@ -20,7 +21,7 @@ void startApplication({
   });
 
   const shutdown = () => {
-    void application.close().catch((error: unknown) => {
+    void application.close().then(() => { closePublicCache(); return disconnectSharedDatabaseClients(); }).catch((error: unknown) => {
       console.error(error);
       process.exitCode = 1;
     });

@@ -2,10 +2,14 @@ type RateLimitEntry = { count: number; resetAt: number };
 
 export function createRequestRateLimiter(now: () => number = Date.now) {
   const entries = new Map<string, RateLimitEntry>();
+  let operations = 0;
 
   return {
     consume({ action, identity, limit, windowMs }: { action: string; identity: string; limit: number; windowMs: number }): { allowed: boolean; retryAfterSeconds: number } {
       const timestamp = now();
+      if (++operations % 1000 === 0) {
+        for (const [key, entry] of entries) if (entry.resetAt <= timestamp) entries.delete(key);
+      }
       const key = `${action}:${identity}`;
       const existing = entries.get(key);
       const entry = !existing || existing.resetAt <= timestamp

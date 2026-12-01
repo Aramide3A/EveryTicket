@@ -1,3 +1,4 @@
+import { invalidatePublic } from '../cache/public-cache.js';
 import { Body, Controller, Delete, Get, Header, Param, Patch, Post, Req } from '@nestjs/common';
 import { ApiBadRequestResponse, ApiBearerAuth, ApiBody, ApiConflictResponse, ApiCreatedResponse, ApiNotFoundResponse, ApiOkResponse, ApiOperation, ApiTags, ApiUnauthorizedResponse } from '@nestjs/swagger';
 import type { Request } from 'express';
@@ -61,6 +62,7 @@ export class AdminCarouselController {
   async update(@Req() request: Request, @Param('imageId') imageId: string, @Body() body: Record<string, unknown> | undefined) {
     const profile = await requireActiveProfile(request, 'ADMIN');
     await withDatabase((database) => updateCarouselSlide({ database, adminProfileId: profile.id, imageId, eyebrow: body?.eyebrow as string, headline: body?.headline as string, copy: body?.copy as string, ctaLabel: body?.ctaLabel as string, ctaHref: body?.ctaHref as string }));
+    await invalidatePublic('carousel');
     return { updated: true };
   }
 
@@ -72,6 +74,7 @@ export class AdminCarouselController {
   async complete(@Req() request: Request, @Param('imageId') imageId: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
     await withDatabase((database) => completeCarouselUpload({ database, adminProfileId: profile.id, imageId, now: new Date(), verifyUploadedObject: (input) => store().verifyCarouselImage(input) }));
+    await invalidatePublic('carousel');
     return { completed: true };
   }
 
@@ -82,6 +85,7 @@ export class AdminCarouselController {
   async remove(@Req() request: Request, @Param('imageId') imageId: string) {
     const profile = await requireActiveProfile(request, 'ADMIN');
     await withDatabase((database) => removeCarouselImage({ database, adminProfileId: profile.id, imageId, deleteObject: (objectKey) => store().deleteCarouselObject({ objectKey }) }));
+    await invalidatePublic('carousel');
     return { removed: true };
   }
 }
